@@ -1,7 +1,7 @@
 import { vi } from 'vitest';
 import OpenAI, { AzureOpenAI } from 'openai';
 import { APIError, OpenAIError } from 'openai/error';
-import { zodResponseFormat } from 'openai/helpers/zod';
+import { zodFunction, zodResponseFormat } from 'openai/helpers/zod';
 import { ChatCompletionStream } from 'openai/lib/ChatCompletionStream';
 import type {
   ChatCompletionSnapshot,
@@ -2177,5 +2177,427 @@ describe('.stream()', () => {
     expect(deltaParsed).toEqual([undefined, undefined]);
     expect(doneParsed).toBeNull();
     expect(completion.choices[0]?.message.parsed).toBeNull();
+  });
+
+  it('accumulates split function.name deltas in plain readable streams', async () => {
+    const chunks = [
+      customToolChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_split_single',
+            type: 'function',
+            function: { name: 'get_', arguments: '' },
+          },
+        ],
+      }),
+      customToolChunk(
+        {
+          tool_calls: [
+            {
+              index: 0,
+              function: { name: 'weather', arguments: '{"city":"SF"}' },
+            },
+          ],
+        },
+        'tool_calls',
+      ),
+    ];
+    const readable = new Stream(async function* replayChunks() {
+      for (const chunk of chunks) {
+        yield chunk;
+      }
+    }, new AbortController()).toReadableStream();
+
+    const completion = await ChatCompletionStream.fromReadableStream(readable).finalChatCompletion();
+
+    expect(completion.choices[0]?.message.tool_calls).toEqual([
+      {
+        id: 'call_split_single',
+        type: 'function',
+        function: { name: 'get_weather', arguments: '{"city":"SF"}' },
+      },
+    ]);
+  });
+
+  it('accumulates multi-fragment split function.name deltas and ignores empty or omitted continuations', async () => {
+    const chunks = [
+      customToolChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_split_multi',
+            type: 'function',
+            function: { name: 'get', arguments: '' },
+          },
+        ],
+      }),
+      customToolChunk({
+        tool_calls: [{ index: 0, function: { name: '_wea', arguments: '' } }],
+      }),
+      customToolChunk({
+        tool_calls: [{ index: 0, function: { name: 'ther', arguments: '{"city":' } }],
+      }),
+      customToolChunk({
+        tool_calls: [{ index: 0, function: { name: '', arguments: '"SF"' } }],
+      }),
+      customToolChunk(
+        {
+          tool_calls: [{ index: 0, function: { arguments: '}' } }],
+        },
+        'tool_calls',
+      ),
+    ];
+    const stream = ChatCompletionStream.createChatCompletion(mockStreamingClient(chunks), {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'Check weather' }],
+    });
+
+    const completion = await stream.finalChatCompletion();
+
+    expect(completion.choices[0]?.message.tool_calls).toEqual([
+      {
+        id: 'call_split_multi',
+        type: 'function',
+        function: { name: 'get_weather', arguments: '{"city":"SF"}' },
+      },
+    ]);
+  });
+
+  it('accumulates split function.name deltas independently across interleaved parallel tool calls', async () => {
+    const chunks = [
+      customToolChunk({
+        role: 'assistant',
+        tool_calls: [
+          { index: 0, id: 'a', type: 'function', function: { name: 'read_', arguments: '{' } },
+          { index: 1, id: 'b', type: 'function', function: { name: 'list_', arguments: '{' } },
+        ],
+      }),
+      customToolChunk(
+        {
+          tool_calls: [
+            { index: 1, function: { name: 'cities', arguments: '}' } },
+            { index: 0, function: { name: 'cities', arguments: '}' } },
+          ],
+        },
+        'tool_calls',
+      ),
+    ];
+    const readable = new Stream(async function* replayChunks() {
+      for (const chunk of chunks) {
+        yield chunk;
+      }
+    }, new AbortController()).toReadableStream();
+
+    const completion = await ChatCompletionStream.fromReadableStream(readable).finalChatCompletion();
+
+    expect(completion.choices[0]?.message.tool_calls).toEqual([
+      { id: 'a', type: 'function', function: { name: 'read_cities', arguments: '{}' } },
+      { id: 'b', type: 'function', function: { name: 'list_cities', arguments: '{}' } },
+    ]);
+  });
+
+  it('keeps repeated full function.name deltas idempotent with and without auto-parseable tools', async () => {
+    const repeatedChunks = [
+      customToolChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_repeat',
+            type: 'function',
+            function: { name: 'get_weather', arguments: '{"city":' },
+          },
+        ],
+      }),
+      customToolChunk(
+        {
+          tool_calls: [{ index: 0, function: { name: 'get_weather', arguments: '"SF"}' } }],
+        },
+        'tool_calls',
+      ),
+    ];
+
+    const plainCompletion = await ChatCompletionStream.createChatCompletion(
+      mockStreamingClient(structuredClone(repeatedChunks)),
+      {
+        model: 'gpt-test',
+        messages: [{ role: 'user', content: 'Check weather' }],
+      },
+    ).finalChatCompletion();
+
+    expect(plainCompletion.choices[0]?.message.tool_calls).toEqual([
+      {
+        id: 'call_repeat',
+        type: 'function',
+        function: { name: 'get_weather', arguments: '{"city":"SF"}' },
+      },
+    ]);
+
+    const parsedCompletion = await ChatCompletionStream.createChatCompletion(
+      mockStreamingClient(structuredClone(repeatedChunks)),
+      {
+        model: 'gpt-test',
+        messages: [{ role: 'user', content: 'Check weather' }],
+        tools: [zodFunction({ name: 'get_weather', parameters: z.object({ city: z.string() }) })],
+      },
+    ).finalChatCompletion();
+
+    expect(parsedCompletion.choices[0]?.message.tool_calls?.[0]).toMatchObject({
+      id: 'call_repeat',
+      type: 'function',
+      function: {
+        name: 'get_weather',
+        arguments: '{"city":"SF"}',
+        parsed_arguments: { city: 'SF' },
+      },
+    });
+  });
+
+  it('accumulates split function.name deltas for an unparsed tool when an unrelated auto-parseable tool is configured', async () => {
+    const chunks = [
+      customToolChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_unrelated',
+            type: 'function',
+            function: { name: 'get_', arguments: '' },
+          },
+        ],
+      }),
+      customToolChunk(
+        {
+          tool_calls: [{ index: 0, function: { name: 'weather', arguments: '{"city":"SF"}' } }],
+        },
+        'tool_calls',
+      ),
+    ];
+    const stream = ChatCompletionStream.createChatCompletion(mockStreamingClient(chunks), {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'Check weather' }],
+      tools: [zodFunction({ name: 'other_tool', parameters: z.object({ value: z.string() }) })],
+    });
+
+    const completion = await stream.finalChatCompletion();
+
+    expect(completion.choices[0]?.message.tool_calls?.[0]).toMatchObject({
+      id: 'call_unrelated',
+      type: 'function',
+      function: {
+        name: 'get_weather',
+        arguments: '{"city":"SF"}',
+        parsed_arguments: null,
+      },
+    });
+  });
+
+  it('parses an auto-parseable tool whose function.name is split before arguments start', async () => {
+    const chunks = [
+      customToolChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_split_auto',
+            type: 'function',
+            function: { name: 'get_', arguments: '' },
+          },
+        ],
+      }),
+      customToolChunk({
+        tool_calls: [{ index: 0, function: { name: 'weather', arguments: '{"city":' } }],
+      }),
+      customToolChunk(
+        {
+          tool_calls: [{ index: 0, function: { arguments: '"SF"}' } }],
+        },
+        'tool_calls',
+      ),
+    ];
+    const stream = ChatCompletionStream.createChatCompletion(mockStreamingClient(chunks), {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'Check weather' }],
+      tools: [zodFunction({ name: 'get_weather', parameters: z.object({ city: z.string() }) })],
+    });
+    const doneEvents: FunctionToolCallArgumentsDoneEvent[] = [];
+    stream.on('tool_calls.function.arguments.done', (event) => doneEvents.push(event));
+
+    const completion = await stream.finalChatCompletion();
+
+    expect(doneEvents).toEqual([
+      {
+        choice_index: 0,
+        index: 0,
+        name: 'get_weather',
+        arguments: '{"city":"SF"}',
+        parsed_arguments: { city: 'SF' },
+      },
+    ]);
+    expect(completion.choices[0]?.message.tool_calls?.[0]).toMatchObject({
+      id: 'call_split_auto',
+      type: 'function',
+      function: {
+        name: 'get_weather',
+        arguments: '{"city":"SF"}',
+        parsed_arguments: { city: 'SF' },
+      },
+    });
+  });
+
+  it('waits for split auto-parseable tool names across interleaved calls before emitting done', async () => {
+    const chunks = [
+      customToolChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_interleaved_auto',
+            type: 'function',
+            function: { name: 'get_', arguments: '' },
+          },
+        ],
+      }),
+      customToolChunk({
+        tool_calls: [
+          {
+            index: 1,
+            id: 'call_interleaved_other',
+            type: 'function',
+            function: { name: 'other_unparsed', arguments: '{}' },
+          },
+        ],
+      }),
+      customToolChunk({
+        tool_calls: [{ index: 0, function: { name: 'weather', arguments: '{"city":"SF"}' } }],
+      }),
+      customToolChunk({}, 'tool_calls'),
+    ];
+    const stream = ChatCompletionStream.createChatCompletion(mockStreamingClient(chunks), {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'Check weather and run other tool' }],
+      tools: [zodFunction({ name: 'get_weather', parameters: z.object({ city: z.string() }) })],
+    });
+    const doneEvents: FunctionToolCallArgumentsDoneEvent[] = [];
+    stream.on('tool_calls.function.arguments.done', (event) => doneEvents.push(event));
+
+    const completion = await stream.finalChatCompletion();
+
+    expect(doneEvents).toEqual([
+      {
+        choice_index: 0,
+        index: 1,
+        name: 'other_unparsed',
+        arguments: '{}',
+        parsed_arguments: null,
+      },
+      {
+        choice_index: 0,
+        index: 0,
+        name: 'get_weather',
+        arguments: '{"city":"SF"}',
+        parsed_arguments: { city: 'SF' },
+      },
+    ]);
+    expect(completion.choices[0]?.message.tool_calls?.[0]).toMatchObject({
+      id: 'call_interleaved_auto',
+      type: 'function',
+      function: {
+        name: 'get_weather',
+        arguments: '{"city":"SF"}',
+        parsed_arguments: { city: 'SF' },
+      },
+    });
+  });
+
+  it('rejects incompatible name, id, and type changes when auto-parseable tools are configured', async () => {
+    const autoTools = [zodFunction({ name: 'get_weather', parameters: z.object({ city: z.string() }) })];
+
+    // Incompatible function.name after non-empty arguments have locked the bound identity.
+    const changedNameChunks = [
+      customToolChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'get_weather', arguments: '{"city":' },
+          },
+        ],
+      }),
+      customToolChunk(
+        {
+          tool_calls: [{ index: 0, function: { name: 'other_tool', arguments: '"SF"}' } }],
+        },
+        'tool_calls',
+      ),
+    ];
+    await expect(
+      ChatCompletionStream.createChatCompletion(mockStreamingClient(changedNameChunks), {
+        model: 'gpt-test',
+        messages: [{ role: 'user', content: 'Reject post-argument rename' }],
+        tools: autoTools,
+      }).finalChatCompletion(),
+    ).rejects.toThrow(/changed tool call identity/u);
+
+    // Changed tool call id on the same index.
+    const changedIdChunks = [
+      customToolChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'get_', arguments: '' },
+          },
+        ],
+      }),
+      customToolChunk(
+        {
+          tool_calls: [{ index: 0, id: 'call_2', function: { name: 'weather', arguments: '{"city":"SF"}' } }],
+        },
+        'tool_calls',
+      ),
+    ];
+    await expect(
+      ChatCompletionStream.createChatCompletion(mockStreamingClient(changedIdChunks), {
+        model: 'gpt-test',
+        messages: [{ role: 'user', content: 'Reject changed tool call id' }],
+        tools: autoTools,
+      }).finalChatCompletion(),
+    ).rejects.toThrow(/changed tool call identity/u);
+
+    // Changed tool call type before non-empty arguments arrive.
+    const changedTypeChunks = [
+      customToolChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'get_', arguments: '' },
+          },
+        ],
+      }),
+      customToolChunk(
+        {
+          tool_calls: [{ index: 0, type: 'custom', custom: { name: 'code_exec', input: '' } }],
+        },
+        'tool_calls',
+      ),
+    ];
+    await expect(
+      ChatCompletionStream.createChatCompletion(mockStreamingClient(changedTypeChunks), {
+        model: 'gpt-test',
+        messages: [{ role: 'user', content: 'Reject changed tool call type' }],
+        tools: autoTools,
+      }).finalChatCompletion(),
+    ).rejects.toThrow(/changed tool call identity/u);
   });
 });

@@ -1518,7 +1518,13 @@ export class ChatCompletionStream<ParsedT = null>
           ? this.#validateStructuredSnapshots(completion).get(choiceSnapshot)
           : undefined;
         for (const index of state.pending_tool_calls) {
-          this.#emitToolCallDoneEvent(choiceSnapshot, choiceIndex, index, validated?.toolCalls.get(index));
+          this.#emitToolCallDoneEvent(
+            choiceSnapshot,
+            choiceIndex,
+            index,
+            validated?.toolCalls.get(index),
+            true,
+          );
         }
       } else if (last) {
         state.current_tool_call_index = last.index;
@@ -1536,6 +1542,7 @@ export class ChatCompletionStream<ParsedT = null>
     choiceIndex: number,
     toolCallIndex: number,
     validated?: ValidatedToolCallSnapshot,
+    finished = false,
   ) {
     const state = this.#getChoiceEventState(choiceSnapshot);
     if (!state.pending_tool_calls.has(toolCallIndex)) {
@@ -1577,7 +1584,11 @@ export class ChatCompletionStream<ParsedT = null>
         // Finalization reports incomplete tool calls with their choice and tool indices.
         return;
       }
-      if (!identity && this.#hasAutoParseableTool && shouldParseToolCall(this.#params, toolCall)) {
+      if (
+        !identity &&
+        this.#hasAutoParseableTool &&
+        (!finished || shouldParseToolCall(this.#params, toolCall))
+      ) {
         return;
       }
       args = toolCall.function;
@@ -1897,6 +1908,43 @@ export class ChatCompletionStream<ParsedT = null>
     throw new OpenAIError(`request ended without sending any chunks`);
   }
 
+  #bindToolCallIdentity(
+    eventState: ChoiceEventState,
+    index: number,
+    toolCall: PartialToolCallSnapshot,
+  ): ToolCallIdentity | undefined {
+    const identity = ownFunctionToolIdentity(toolCall);
+    const configuredTool =
+      identity &&
+      this.#params?.tools?.find(
+        (tool) => isChatCompletionFunctionTool(tool) && tool.function.name === identity.name,
+      );
+    if (!identity) {
+      return undefined;
+    }
+
+    const boundIdentity: ToolCallIdentity = {
+      ...identity,
+      parseable:
+        configuredTool !== undefined &&
+        shouldParseToolCall(this.#params, {
+          type: identity.type,
+          function: { name: identity.name },
+        }),
+    };
+    eventState.tool_call_identities.set(index, boundIdentity);
+    if (!boundIdentity.parseable) {
+      const provisionalState = eventState.tool_call_parse_states.get(index);
+      if (provisionalState) {
+        this.#partialJSONParseBudget.bytes -= provisionalState.bytes;
+        this.#partialJSONParseBudget.fragments -= provisionalState.fragments;
+        this.#partialJSONParseBudget.work -= provisionalState.work;
+        eventState.tool_call_parse_states.delete(index);
+      }
+    }
+    return boundIdentity;
+  }
+
   #accumulateChatCompletion(
     chunk: ChatCompletionChunk,
     capturedChoiceFrames: WeakMap<object, CapturedChoiceToolCallFrames>,
@@ -2100,11 +2148,33 @@ export class ChatCompletionStream<ParsedT = null>
           const functionName = fn?.name;
           const eventState = this.#hasAutoParseableTool ? this.#getChoiceEventState(choice) : undefined;
           let boundIdentity = eventState?.tool_call_identities.get(index);
+          if (eventState && id !== undefined && id !== '') {
+            const existingId = Object.getOwnPropertyDescriptor(tool_call, 'id');
+            if (
+              existingId &&
+              'value' in existingId &&
+              typeof existingId.value === 'string' &&
+              existingId.value.length > 0 &&
+              existingId.value !== id
+            ) {
+              throw new OpenAIError('Chat completion stream contains a changed tool call identity');
+            }
+          }
           if (boundIdentity) {
             assertBoundToolCallIdentity(tool_call, boundIdentity);
             if (
               (type !== undefined && type !== boundIdentity.type) ||
-              (functionName !== undefined && functionName !== boundIdentity.name)
+              (functionName !== undefined && functionName !== '' && functionName !== boundIdentity.name)
+            ) {
+              throw new OpenAIError('Chat completion stream contains a changed tool call identity');
+            }
+          } else if (eventState && type !== undefined) {
+            const existingType = Object.getOwnPropertyDescriptor(tool_call, 'type');
+            if (
+              existingType &&
+              'value' in existingType &&
+              existingType.value !== undefined &&
+              existingType.value !== type
             ) {
               throw new OpenAIError('Chat completion stream contains a changed tool call identity');
             }
@@ -2128,45 +2198,43 @@ export class ChatCompletionStream<ParsedT = null>
           }
           if (fn) {
             const argumentFragment = fn.arguments;
+            const existingFunction = tool_call.function;
+            const functionSnapshot = (tool_call.function ??= { name: '', arguments: '' });
+            let currentName: string;
+            if (eventState) {
+              const nameDescriptor = Object.getOwnPropertyDescriptor(functionSnapshot, 'name');
+              if (
+                !nameDescriptor ||
+                !('value' in nameDescriptor) ||
+                typeof nameDescriptor.value !== 'string'
+              ) {
+                throw new OpenAIError('Chat completion stream contains an unsafe structured JSON snapshot');
+              }
+              currentName = nameDescriptor.value;
+            } else {
+              currentName = functionSnapshot.name;
+            }
             // Reopen a notified non-strict call only when its payload changes.
             if (
-              !tool_call.function ||
+              !existingFunction ||
               (argumentFragment != null && argumentFragment.length > 0) ||
-              (functionName && functionName !== tool_call.function.name)
+              (functionName && functionName !== currentName)
             ) {
               this.#getChoiceEventState(choice).pending_tool_calls.add(index);
             }
-            const functionSnapshot = (tool_call.function ??= { name: functionName ?? '', arguments: '' });
-            if (functionName) {
-              functionSnapshot.name = functionName;
+            // Accumulate split function.name deltas while keeping repeated full names idempotent.
+            if (functionName && functionName !== currentName) {
+              functionSnapshot.name = currentName + functionName;
             }
             if (eventState && !boundIdentity) {
-              const identity = ownFunctionToolIdentity(tool_call);
-              const configuredTool =
-                identity &&
-                this.#params?.tools?.find(
-                  (tool) => isChatCompletionFunctionTool(tool) && tool.function.name === identity.name,
-                );
-              if (identity) {
-                boundIdentity = {
-                  ...identity,
-                  parseable:
-                    configuredTool !== undefined &&
-                    shouldParseToolCall(this.#params, {
-                      type: identity.type,
-                      function: { name: identity.name },
-                    }),
-                };
-                eventState.tool_call_identities.set(index, boundIdentity);
-                if (!boundIdentity.parseable) {
-                  const provisionalState = eventState.tool_call_parse_states.get(index);
-                  if (provisionalState) {
-                    this.#partialJSONParseBudget.bytes -= provisionalState.bytes;
-                    this.#partialJSONParseBudget.fragments -= provisionalState.fragments;
-                    this.#partialJSONParseBudget.work -= provisionalState.work;
-                    eventState.tool_call_parse_states.delete(index);
-                  }
-                }
+              // Defer binding tool identity until non-empty arguments arrive so split
+              // function.name chunks can finish assembling before locking parser budgets.
+              const existingArguments = captureStructuredJSONSnapshot(functionSnapshot, 'arguments');
+              if (typeof existingArguments !== 'string') {
+                throw new OpenAIError('Chat completion stream contains an unsafe structured JSON snapshot');
+              }
+              if (existingArguments.length > 0 || (argumentFragment != null && argumentFragment.length > 0)) {
+                boundIdentity = this.#bindToolCallIdentity(eventState, index, tool_call);
               }
             }
             if (argumentFragment != null) {
@@ -2203,6 +2271,14 @@ export class ChatCompletionStream<ParsedT = null>
               } else {
                 functionSnapshot.arguments += argumentFragment;
               }
+            }
+          } else if (eventState && !boundIdentity && tool_call.function) {
+            const existingArguments = captureStructuredJSONSnapshot(tool_call.function, 'arguments');
+            if (typeof existingArguments !== 'string') {
+              throw new OpenAIError('Chat completion stream contains an unsafe structured JSON snapshot');
+            }
+            if (existingArguments.length > 0) {
+              this.#bindToolCallIdentity(eventState, index, tool_call);
             }
           }
           capturedToolCalls.push(Object.freeze({ index, arguments_delta: argumentsDelta }));
